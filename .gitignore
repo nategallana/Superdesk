@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+*.rar
+*.zip
+icon.ico
+.venv/
+venv/
