@@ -5,9 +5,9 @@ Personal remote desktop app for Windows with **no time limits**, **two-way file 
 ## Features
 - Live remote desktop viewing with full mouse and keyboard control
 - **Same Wi-Fi auto-discovery** — PCs hosting Superdesk on the same Wi-Fi automatically appear under **Discovered on this Wi-Fi** for one-click connecting
-- Built-in **Remote File Manager** (browse drives, download files, upload to any folder) + quick **Send Files**
+- Built-in **Remote File Manager** (browse drives, download files, upload to any folder), quick **Send Files**, and **Drag & Drop** files/folders directly onto the remote window, File Manager, or host window
 - End-to-end **AES-256-GCM** encryption derived from your access password (PBKDF2-SHA256)
-- Recent sessions grid with saved thumbnails and optional remembered passwords (encrypted with Windows DPAPI)
+- Recent sessions grid with saved thumbnails, **custom desk renaming**, and optional remembered passwords (encrypted with Windows DPAPI)
 - Automatic port fallback starting at TCP **7171** (avoids conflicting with AnyDesk on port 7070)
 - Automatic hosting on launch (ready for incoming connections immediately), plus optional launch-at-Windows-startup for unattended access
 - Single portable `Superdesk.exe` — no installer or Python required on target PCs
@@ -24,6 +24,7 @@ Personal remote desktop app for Windows with **no time limits**, **two-way file 
    - Enter the password when prompted (tick **Remember password** for one-click reconnects from **Recent Sessions**).
 
 ## File Transfer
+- **Drag & Drop:** drag files or folders from Windows Explorer straight onto the remote session window (saves to `Downloads\Superdesk Received`), onto the **Remote File Manager** (uploads into the open folder), or onto the host window while a viewer is connected.
 - **📁 File Manager** (session toolbar): browse the remote PC's drives, download files, or upload into any folder.
 - **⬆ Send Files** (session toolbar): quickly send files to the remote PC's `Downloads\Superdesk Received`.
 - **⬆ Send file to viewer** (host sidebar): push files from the host to the connected viewer.

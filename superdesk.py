@@ -14,6 +14,7 @@ One .exe does both jobs:
 
 import base64
 import ctypes
+import ctypes.wintypes as wt
 import hashlib
 import io
 import json
@@ -169,6 +170,90 @@ def enable_keepalive(sock):
         pass
 
 
+# Native Windows Explorer Drag & Drop (WM_DROPFILES via comctl32 SetWindowSubclass)
+_DROP_HOOKS = {}
+_WM_DROPFILES = 0x0233
+_WM_NCDESTROY = 0x0082
+_WM_COPYDATA = 0x004A
+_WM_COPYGLOBALDATA = 0x0049
+_MSGFLT_ALLOW = 1
+
+try:
+    _LRESULT = ctypes.c_ssize_t
+    _UINT_PTR = ctypes.c_size_t
+    _DWORD_PTR = ctypes.c_size_t
+    _SUBCLASSPROC = ctypes.WINFUNCTYPE(
+        _LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM, _UINT_PTR, _DWORD_PTR
+    )
+    _user32 = ctypes.windll.user32
+    _shell32 = ctypes.windll.shell32
+    _comctl32 = ctypes.windll.comctl32
+    _comctl32.SetWindowSubclass.argtypes = [wt.HWND, _SUBCLASSPROC, _UINT_PTR, _DWORD_PTR]
+    _comctl32.SetWindowSubclass.restype = wt.BOOL
+    _comctl32.RemoveWindowSubclass.argtypes = [wt.HWND, _SUBCLASSPROC, _UINT_PTR]
+    _comctl32.RemoveWindowSubclass.restype = wt.BOOL
+    _comctl32.DefSubclassProc.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+    _comctl32.DefSubclassProc.restype = _LRESULT
+    _shell32.DragAcceptFiles.argtypes = [wt.HWND, wt.BOOL]
+    _shell32.DragAcceptFiles.restype = None
+    _shell32.DragQueryFileW.argtypes = [wt.HANDLE, wt.UINT, wt.LPWSTR, wt.UINT]
+    _shell32.DragQueryFileW.restype = wt.UINT
+    _shell32.DragFinish.argtypes = [wt.HANDLE]
+    _shell32.DragFinish.restype = None
+    _user32.GetParent.argtypes = [wt.HWND]
+    _user32.GetParent.restype = wt.HWND
+    if hasattr(_user32, "ChangeWindowMessageFilterEx"):
+        _user32.ChangeWindowMessageFilterEx.argtypes = [wt.HWND, wt.UINT, wt.DWORD, ctypes.c_void_p]
+        _user32.ChangeWindowMessageFilterEx.restype = wt.BOOL
+except Exception:
+    _SUBCLASSPROC = None
+
+
+def enable_file_drop(win, ui_call, on_drop):
+    """Enable native Windows Explorer drag-and-drop onto a Tk/Toplevel window."""
+    if _SUBCLASSPROC is None:
+        return
+    try:
+        win.update_idletasks()
+        inner = win.winfo_id()
+        hwnd = _user32.GetParent(inner) or inner
+        if not hwnd or hwnd in _DROP_HOOKS:
+            return
+
+        def proc(h, msg, wparam, lparam, uid, ref):
+            if msg == _WM_DROPFILES:
+                hdrop = wt.HANDLE(wparam)
+                paths = []
+                try:
+                    count = _shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    for i in range(count):
+                        n = _shell32.DragQueryFileW(hdrop, i, None, 0)
+                        buf = ctypes.create_unicode_buffer(n + 1)
+                        _shell32.DragQueryFileW(hdrop, i, buf, n + 1)
+                        if buf.value:
+                            paths.append(buf.value)
+                finally:
+                    _shell32.DragFinish(hdrop)
+                if paths:
+                    ui_call(lambda p=paths: on_drop(p))
+                return 0
+            if msg == _WM_NCDESTROY:
+                hook = _DROP_HOOKS.pop(h, None)
+                if hook is not None:
+                    _comctl32.RemoveWindowSubclass(h, hook, uid)
+            return _comctl32.DefSubclassProc(h, msg, wparam, lparam)
+
+        cproc = _SUBCLASSPROC(proc)
+        if _comctl32.SetWindowSubclass(hwnd, cproc, 1, 0):
+            _DROP_HOOKS[hwnd] = cproc
+            _shell32.DragAcceptFiles(hwnd, True)
+            if hasattr(_user32, "ChangeWindowMessageFilterEx"):
+                for m in (_WM_DROPFILES, _WM_COPYDATA, _WM_COPYGLOBALDATA):
+                    _user32.ChangeWindowMessageFilterEx(hwnd, m, _MSGFLT_ALLOW, None)
+    except Exception:
+        pass
+
+
 def exe_command():
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
@@ -290,6 +375,12 @@ class FileReceiver:
             dest_dir = info.get("dest_dir")
             if not dest_dir or not os.path.isdir(dest_dir):
                 dest_dir = RECEIVE_DIR
+            rel_dir = info.get("rel_dir")
+            if rel_dir:
+                parts = [safe_name(p) for p in str(rel_dir).replace("\\", "/").split("/")
+                         if p and p not in (".", "..")]
+                if parts:
+                    dest_dir = os.path.join(dest_dir, *parts)
             os.makedirs(dest_dir, exist_ok=True)
             final = unique_path(os.path.join(dest_dir, name))
         part = final + ".sdpart"
@@ -362,6 +453,38 @@ def send_file(conn, path, transfers, fid=None, extra=None):
             conn.send_json(M_FILE_ERR, {"id": fid, "error": str(e)})
         except Exception:
             pass
+
+
+def collect_drop_files(paths):
+    """Expand dropped file/folder paths into (local_path, rel_dir) pairs."""
+    items = []
+    for raw in paths:
+        if os.path.isfile(raw):
+            items.append((raw, ""))
+        elif os.path.isdir(raw):
+            norm = os.path.normpath(raw)
+            root_name = safe_name(os.path.basename(norm))
+            for dirpath, _, filenames in os.walk(norm):
+                rel = os.path.relpath(dirpath, norm)
+                rel_dir = root_name if rel == "." else os.path.join(root_name, rel)
+                for fn in filenames:
+                    items.append((os.path.join(dirpath, fn), rel_dir))
+    return items
+
+
+def send_files_batch(conn, items, transfers, dest_dir=None, on_done=None):
+    """Send a list of (path, rel_dir) pairs sequentially over a connection."""
+    for path, rel_dir in items:
+        if conn.closed:
+            break
+        extra = {}
+        if dest_dir:
+            extra["dest_dir"] = dest_dir
+        if rel_dir:
+            extra["rel_dir"] = rel_dir
+        send_file(conn, path, transfers, extra=extra or None)
+    if on_done:
+        on_done()
 
 
 def list_directory(path):
@@ -682,6 +805,14 @@ class HostServer:
         if conn:
             threading.Thread(target=send_file, args=(conn, path, self.transfers), daemon=True).start()
 
+    def send_items_to_viewer(self, items):
+        with self._conn_lock:
+            conn = self.conn
+        if conn and items:
+            threading.Thread(target=send_files_batch, args=(conn, items, self.transfers), daemon=True).start()
+            return True
+        return False
+
 
 # --------------------------------------------------------------------------- #
 # Viewer (the PC doing the controlling)
@@ -742,7 +873,7 @@ class ViewerWindow:
 
         self.address = address
         self.last_img = None
-        name = info.get("name", address)
+        name = app.display_name(address, info.get("name", address))
         self.win = tk.Toplevel(app.root, bg=BG)
         self.win.title(f"{name} - {APP_NAME}")
         self.win.geometry("1280x800")
@@ -757,8 +888,14 @@ class ViewerWindow:
         top.pack(side=tk.TOP, fill=tk.X)
         tab = tk.Frame(top, bg="white")
         tab.pack(side=tk.LEFT, padx=(10, 18))
-        tk.Label(tab, text=f"🖥  {name}", bg="white", fg=TEXT,
-                 font=("Segoe UI", 10, "bold"), pady=10).pack()
+        tab_row = tk.Frame(tab, bg="white")
+        tab_row.pack()
+        self.tab_label = tk.Label(tab_row, text=f"🖥  {name}", bg="white", fg=TEXT,
+                                  font=("Segoe UI", 10, "bold"), pady=10)
+        self.tab_label.pack(side=tk.LEFT)
+        FlatButton(tab_row, "✎", lambda: self.app.rename_desk(self.address, parent=self.win),
+                   bg="white", fg=MUTED, hover="#EEEEEE", font=("Segoe UI", 10),
+                   padx=5, pady=2).pack(side=tk.LEFT, padx=(4, 0))
         tk.Frame(tab, bg=RED, height=3).pack(fill=tk.X)
         for text, cmd in [("📁  File Manager", self.open_browser), ("⬆  Send Files", self.pick_and_send),
                           ("📂  Received", self.app.open_received), ("⛶  Fullscreen", self.toggle_fullscreen)]:
@@ -778,7 +915,8 @@ class ViewerWindow:
         dot = tk.Canvas(sb, width=10, height=10, bg="white", highlightthickness=0)
         dot.create_oval(1, 1, 9, 9, fill=GREEN, outline="")
         dot.pack(side=tk.LEFT, padx=(12, 6))
-        self.status = tk.StringVar(value="Connected (end-to-end encrypted). Click inside the screen to control it.  F11 = fullscreen")
+        self.status = tk.StringVar(
+            value="Connected (end-to-end encrypted). Drag & drop files here to send.  F11 = fullscreen")
         tk.Label(sb, textvariable=self.status, bg="white", fg=TEXT, font=("Segoe UI", 9),
                  anchor="w", pady=5).pack(side=tk.LEFT, fill=tk.X)
 
@@ -797,10 +935,18 @@ class ViewerWindow:
         self.canvas.bind("<FocusOut>", lambda e: self.release_held())
         self.win.bind("<F11>", lambda e: self.toggle_fullscreen())
         self.canvas.focus_set()
+        enable_file_drop(self.win, app.ui_call, self.on_drop_files)
 
         self.send_quality()
         threading.Thread(target=self.recv_loop, daemon=True).start()
         self.poll()
+
+    def update_title(self):
+        if self.closed:
+            return
+        name = self.app.display_name(self.address, self.info.get("name", self.address))
+        self.win.title(f"{name} - {APP_NAME}")
+        self.tab_label.configure(text=f"🖥  {name}")
 
     # ---- network ----
     def safe_send_json(self, mtype, obj):
@@ -947,14 +1093,27 @@ class ViewerWindow:
         self.held.clear()
 
     # ---- files ----
-    def pick_and_send(self, dest_dir=None):
+    def send_paths(self, paths, dest_dir=None, on_done=None):
+        items = collect_drop_files(paths)
+        if not items:
+            return 0
+        threading.Thread(target=send_files_batch, args=(self.conn, items, self.transfers),
+                         kwargs={"dest_dir": dest_dir, "on_done": on_done}, daemon=True).start()
+        dest_label = dest_dir or "Downloads\\Superdesk Received"
+        self.status.set(f"Sending {len(items)} file(s) → remote '{dest_label}'")
+        return len(items)
+
+    def on_drop_files(self, paths):
+        if self.closed:
+            return
+        n = self.send_paths(paths)
+        if not n:
+            self.status.set("Dropped folder is empty.")
+
+    def pick_and_send(self, dest_dir=None, on_done=None):
         paths = filedialog.askopenfilenames(parent=self.win, title="Send files to remote PC")
-        for p in paths:
-            extra = {"dest_dir": dest_dir} if dest_dir else None
-            threading.Thread(target=send_file, args=(self.conn, p, self.transfers),
-                             kwargs={"extra": extra}, daemon=True).start()
-        if paths and not dest_dir:
-            self.status.set(f"Sending {len(paths)} file(s) → remote 'Downloads\\Superdesk Received'")
+        if paths:
+            self.send_paths(paths, dest_dir=dest_dir, on_done=on_done)
 
     def request_download(self, remote_path, local_path):
         req = secrets.randbits(31)
@@ -1030,6 +1189,7 @@ class RemoteBrowser:
         self.msg = tk.StringVar()
         ttk.Label(btns, textvariable=self.msg).pack(side=tk.LEFT, padx=8)
         self.entries = {}
+        enable_file_drop(self.top, viewer.app.ui_call, self.on_drop_files)
         self.go("")
 
     def alive(self):
@@ -1067,7 +1227,8 @@ class RemoteBrowser:
                                    values=("" if e["dir"] else human_size(e["size"]),
                                            "Folder" if e["dir"] else "File"))
             self.entries[iid] = e
-        self.msg.set(f"{len(d['entries'])} items")
+        hint = "  •  Drag & drop files here to upload" if self.path else "  •  Open a folder to drop files into it"
+        self.msg.set(f"{len(d['entries'])} items{hint}")
 
     def full(self, name):
         return name if not self.path else os.path.join(self.path, name)
@@ -1099,8 +1260,23 @@ class RemoteBrowser:
         if not self.path:
             messagebox.showinfo(APP_NAME, "Open a folder first.", parent=self.top)
             return
-        self.viewer.pick_and_send(dest_dir=self.path)
-        self.top.after(1500, lambda: self.go(self.path))
+        cur = self.path
+        self.viewer.pick_and_send(dest_dir=cur, on_done=lambda: self.viewer.app.ui_call(
+            lambda: self.alive() and self.path == cur and self.go(cur)))
+
+    def on_drop_files(self, paths):
+        if not self.alive():
+            return
+        if not self.path:
+            self.msg.set("Open a folder first to drag & drop files into it.")
+            return
+        cur = self.path
+        n = self.viewer.send_paths(paths, dest_dir=cur, on_done=lambda: self.viewer.app.ui_call(
+            lambda: self.alive() and self.path == cur and self.go(cur)))
+        if n:
+            self.msg.set(f"Uploading {n} file(s)…")
+        else:
+            self.msg.set("Dropped folder is empty.")
 
 
 # --------------------------------------------------------------------------- #
@@ -1275,6 +1451,43 @@ class PasswordDialog:
             self.top.destroy()
 
 
+class RenameDialog:
+    def __init__(self, parent, addr, current_name, original_name=None, has_alias=False):
+        self.result = None  # None = cancelled, "" = reset to default, str = new name
+        self.top, body = dialog_shell(parent, "Rename Desk", "✎  Rename Remote Desk")
+        sub = f"{addr}  ({original_name})" if original_name and original_name != addr else addr
+        tk.Label(body, text=f"Enter a custom name for  {sub}", bg="white", fg=TEXT,
+                 font=("Segoe UI", 10)).pack(anchor="w")
+        ef = tk.Frame(body, bg=BORDER, padx=1, pady=1)
+        ef.pack(fill=tk.X, pady=(10, 6))
+        self.entry = tk.Entry(ef, relief="flat", font=("Segoe UI", 12), width=30)
+        self.entry.insert(0, current_name or "")
+        self.entry.pack(fill=tk.X, ipady=5, ipadx=6)
+        tk.Label(body, text="Leave blank to use the remote PC's default name.", bg="white", fg=MUTED,
+                 font=("Segoe UI", 8)).pack(anchor="w")
+        btns = tk.Frame(body, bg="white")
+        btns.pack(fill=tk.X, pady=(14, 0))
+        if has_alias:
+            FlatButton(btns, "Reset", self.reset, bg="#EEEEEE", fg=TEXT, hover="#E0E0E0").pack(side=tk.LEFT)
+        FlatButton(btns, "Save", self.ok).pack(side=tk.RIGHT)
+        FlatButton(btns, "Cancel", self.top.destroy, bg="#EEEEEE", fg=TEXT, hover="#E0E0E0").pack(side=tk.RIGHT, padx=8)
+        self.entry.bind("<Return>", lambda e: self.ok())
+        self.top.bind("<Escape>", lambda e: self.top.destroy())
+        center_on(self.top, parent)
+        self.top.grab_set()
+        self.entry.focus_set()
+        self.entry.select_range(0, "end")
+        parent.wait_window(self.top)
+
+    def ok(self):
+        self.result = self.entry.get().strip()
+        self.top.destroy()
+
+    def reset(self):
+        self.result = ""
+        self.top.destroy()
+
+
 class SettingsDialog:
     def __init__(self, app):
         self.app = app
@@ -1322,6 +1535,8 @@ class App:
             self.cfg["config_version"] = 2
         self.cfg.setdefault("auto_host", True)
         self.cfg.setdefault("quality", "Medium")
+        if not isinstance(self.cfg.get("aliases"), dict):
+            self.cfg["aliases"] = {}
         recent = self.cfg.get("recent", [])
         self.cfg["recent"] = [r if isinstance(r, dict) else {"addr": r} for r in recent][:MAX_RECENT]
         save_config(self.cfg)
@@ -1361,6 +1576,7 @@ class App:
         self.refresh_address()
         auto_start = self.cfg["auto_host"] or startup
         self.update_host_ui("Starting host…" if auto_start else "Offline — click Start Hosting to allow remote access.")
+        enable_file_drop(self.root, self.ui_call, self.on_host_drop)
 
         self.root.after(15, self.process_queue)
         threading.Thread(target=self._discover_loop, daemon=True).start()
@@ -1473,6 +1689,8 @@ class App:
         sec = dict(bg="#F1F1F1", fg=TEXT, hover="#E4E4E4", font=("Segoe UI", 9), pady=6)
         FlatButton(self.session_box, "⬆  Send file to viewer", self.host_send, **sec).pack(fill=tk.X, pady=(8, 0))
         FlatButton(self.session_box, "✖  Disconnect viewer", self.kick, **sec).pack(fill=tk.X, pady=(6, 0))
+        tk.Label(self.session_box, text="Tip: Drag & drop files onto this window to send.",
+                 fg=MUTED, font=("Segoe UI", 8), wraplength=280, justify="left", **w).pack(anchor="w", pady=(6, 0))
         self.host_xfer = tk.Label(pad, text="", fg=MUTED, font=("Segoe UI", 8), wraplength=280,
                                   justify="left", **w)
         self.host_xfer.pack(anchor="w", pady=(8, 0))
@@ -1558,6 +1776,7 @@ class App:
         self.disc_section.pack(fill=tk.X, before=self.recent_hdr)
         for i, d in enumerate(self.discovered.values()):
             addr = d["addr"]
+            shown = self.display_name(addr, d["name"])
             card = tk.Frame(self.disc_cards, bg="white", highlightthickness=1,
                             highlightbackground=BORDER, cursor="hand2", padx=14, pady=10)
             card.grid(row=0, column=i, padx=(0, 12), pady=(0, 4), sticky="nw")
@@ -1566,14 +1785,24 @@ class App:
             dot = tk.Canvas(top, width=10, height=10, bg="white", highlightthickness=0)
             dot.create_oval(1, 1, 9, 9, fill=GREEN, outline="")
             dot.pack(side=tk.LEFT, padx=(0, 6))
-            n = tk.Label(top, text=d["name"], bg="white", fg=TEXT, font=("Segoe UI", 10, "bold"))
+            n = tk.Label(top, text=shown, bg="white", fg=TEXT, font=("Segoe UI", 10, "bold"))
             n.pack(side=tk.LEFT)
+            ren = FlatButton(top, "✎", lambda ad=addr: self.rename_desk(ad), bg="white", fg=MUTED,
+                             hover="#EEEEEE", font=("Segoe UI", 9), padx=4, pady=0)
+            ren.pack(side=tk.RIGHT, padx=(8, 0))
             a = tk.Label(card, text=f"{addr}  •  Same Wi-Fi", bg="white", fg=MUTED, font=("Segoe UI", 9))
             a.pack(anchor="w", pady=(3, 0))
             for wdg in (card, top, dot, n, a):
                 wdg.bind("<Button-1>", lambda e, ad=addr: self.connect(ad))
                 wdg.bind("<Enter>", lambda e, c=card: c.configure(highlightbackground=RED))
                 wdg.bind("<Leave>", lambda e, c=card: c.configure(highlightbackground=BORDER))
+                wdg.bind("<Button-3>", lambda e, ad=addr: self.disc_menu(e, ad))
+
+    def disc_menu(self, e, addr):
+        m = tk.Menu(self.root, tearoff=0)
+        m.add_command(label="Connect", command=lambda: self.connect(addr))
+        m.add_command(label="Rename…", command=lambda: self.rename_desk(addr))
+        m.tk_popup(e.x_root, e.y_root)
 
     # ------------------------------------------------------------ helpers
     def ui_call(self, fn):
@@ -1704,21 +1933,68 @@ class App:
             pic.pack()
             info = tk.Frame(card, bg="white", padx=10, pady=8)
             info.pack(fill=tk.X)
-            n = tk.Label(info, text=r.get("name") or addr, bg="white", fg=TEXT,
+            title_row = tk.Frame(info, bg="white")
+            title_row.pack(fill=tk.X)
+            shown = self.display_name(addr, r.get("name"))
+            n = tk.Label(title_row, text=shown, bg="white", fg=TEXT,
                          font=("Segoe UI", 10, "bold"), anchor="w")
-            n.pack(fill=tk.X)
+            n.pack(side=tk.LEFT, fill=tk.X, expand=True)
+            ren = FlatButton(title_row, "✎", lambda ad=addr: self.rename_desk(ad), bg="white", fg=MUTED,
+                             hover="#EEEEEE", font=("Segoe UI", 9), padx=4, pady=0)
+            ren.pack(side=tk.RIGHT)
             a = tk.Label(info, text=addr + ("   🔑" if r.get("pw") else ""), bg="white", fg=MUTED,
                          font=("Segoe UI", 9), anchor="w")
             a.pack(fill=tk.X)
-            for wdg in (card, pic, info, n, a):
+            for wdg in (card, pic, info, title_row, n, a):
                 wdg.bind("<Button-1>", lambda e, ad=addr: self.connect(ad))
                 wdg.bind("<Enter>", lambda e, c=card: c.configure(highlightbackground=RED))
                 wdg.bind("<Leave>", lambda e, c=card: c.configure(highlightbackground=BORDER))
                 wdg.bind("<Button-3>", lambda e, ad=addr: self.card_menu(e, ad))
 
+    def display_name(self, addr, fallback=None):
+        alias = self.cfg.get("aliases", {}).get(addr)
+        if alias:
+            return alias
+        if fallback:
+            return fallback
+        r = self.find_recent(addr)
+        if r and r.get("name"):
+            return r["name"]
+        d = self.discovered.get(addr)
+        if d and d.get("name"):
+            return d["name"]
+        return addr
+
+    def rename_desk(self, addr, parent=None):
+        aliases = self.cfg.get("aliases", {})
+        r = self.find_recent(addr)
+        d = self.discovered.get(addr)
+        orig = (r and r.get("name")) or (d and d.get("name")) or addr
+        current = aliases.get(addr) or orig
+        res = RenameDialog(parent or self.root, addr, current, orig, has_alias=addr in aliases).result
+        if res is not None:
+            self.set_alias(addr, res)
+
+    def set_alias(self, addr, name):
+        name = (name or "").strip()
+        aliases = self.cfg.setdefault("aliases", {})
+        if name:
+            aliases[addr] = name
+        else:
+            aliases.pop(addr, None)
+        save_config(self.cfg)
+        self.render_recent()
+        self.render_discovered()
+        for v in self.viewers:
+            if v.address == addr:
+                v.update_title()
+        shown = self.display_name(addr)
+        self.set_status(f"Renamed {addr} to “{shown}”." if name else f"Reset name for {addr} to “{shown}”.")
+
     def card_menu(self, e, addr):
         m = tk.Menu(self.root, tearoff=0)
         m.add_command(label="Connect", command=lambda: self.connect(addr))
+        m.add_command(label="Rename…", command=lambda: self.rename_desk(addr))
         m.add_command(label="Forget saved password", command=lambda: self.set_saved_password(addr, None))
         m.add_separator()
         m.add_command(label="Remove from recent", command=lambda: self.remove_recent(addr))
@@ -1818,8 +2094,20 @@ class App:
 
     def host_send(self):
         if self.host and self.host.conn:
-            for p in filedialog.askopenfilenames(title="Send files to the viewer"):
-                self.host.send_file_to_viewer(p)
+            paths = filedialog.askopenfilenames(title="Send files to the viewer")
+            if paths:
+                self.host.send_items_to_viewer(collect_drop_files(paths))
+
+    def on_host_drop(self, paths):
+        if not (self.host and self.host.conn):
+            self.set_status("No viewer connected — open a session or wait for a viewer to drop files.", MUTED)
+            return
+        items = collect_drop_files(paths)
+        if not items:
+            self.set_status("Dropped folder is empty.", MUTED)
+            return
+        if self.host.send_items_to_viewer(items):
+            self.set_status(f"Sending {len(items)} file(s) to {self.host.peer}…")
 
     # ---------------------------------------------------------- connecting
     def connect(self, addr=None, password=None, remember=None, error=None):
@@ -1883,7 +2171,8 @@ class App:
         self.cfg["recent"] = ([r] + [x for x in self.cfg["recent"] if x["addr"] != addr])[:MAX_RECENT]
         save_config(self.cfg)
         self.render_recent()
-        self.set_status(f"Connected to {r['name']} ({addr}).")
+        shown = self.display_name(addr, r["name"])
+        self.set_status(f"Connected to {shown} ({addr}).")
         self.viewers.append(ViewerWindow(self, conn, info, addr))
 
     def on_connect_failed(self, addr, msg, wrong_pw=False):
