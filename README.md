@@ -4,6 +4,7 @@ Personal remote desktop app for Windows with **no time limits**, **two-way file 
 
 ## Features
 - Live remote desktop viewing with full mouse and keyboard control
+- **Two-way clipboard sync** — copy text, images/screenshots, or files (`Ctrl+C`) on your PC and paste (`Ctrl+V`) straight onto the remote desktop (and copy text/images back)
 - **Same Wi-Fi auto-discovery** — PCs hosting Superdesk on the same Wi-Fi automatically appear under **Discovered on this Wi-Fi** for one-click connecting
 - Built-in **Remote File Manager** (browse drives, download files, upload to any folder), quick **Send Files**, and **Drag & Drop** files/folders directly onto the remote window, File Manager, or host window
 - End-to-end **AES-256-GCM** encryption derived from your access password (PBKDF2-SHA256)

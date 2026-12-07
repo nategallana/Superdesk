@@ -64,7 +64,7 @@ CHUNK = 256 * 1024
 M_AUTH, M_AUTH_OK, M_FRAME = 1, 2, 3
 M_MOUSE_MOVE, M_MOUSE_BTN, M_SCROLL, M_KEY = 4, 5, 6, 7
 M_FILE_START, M_FILE_CHUNK, M_FILE_END, M_FILE_ERR = 8, 9, 10, 11
-M_SETTINGS, M_LIST, M_LIST_RESULT, M_GET, M_BYE = 12, 13, 14, 15, 16
+M_SETTINGS, M_LIST, M_LIST_RESULT, M_GET, M_BYE, M_CLIPBOARD = 12, 13, 14, 15, 16, 17
 
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP_NAME)
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
@@ -254,6 +254,227 @@ def enable_file_drop(win, ui_call, on_drop):
         pass
 
 
+# Native Windows Clipboard sync (text, images, and copied files)
+_CLIP_LOCK = threading.Lock()
+_CF_DIB = 8
+_CF_UNICODETEXT = 13
+_CF_HDROP = 15
+_GMEM_MOVEABLE = 0x0002
+_MAX_CLIP_TEXT = 4 * 1024 * 1024
+_MAX_CLIP_IMG = 12 * 1024 * 1024
+
+try:
+    _kernel32 = ctypes.windll.kernel32
+    _user32.OpenClipboard.argtypes = [wt.HWND]
+    _user32.OpenClipboard.restype = wt.BOOL
+    _user32.CloseClipboard.argtypes = []
+    _user32.CloseClipboard.restype = wt.BOOL
+    _user32.EmptyClipboard.argtypes = []
+    _user32.EmptyClipboard.restype = wt.BOOL
+    _user32.IsClipboardFormatAvailable.argtypes = [wt.UINT]
+    _user32.IsClipboardFormatAvailable.restype = wt.BOOL
+    _user32.GetClipboardData.argtypes = [wt.UINT]
+    _user32.GetClipboardData.restype = wt.HANDLE
+    _user32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+    _user32.SetClipboardData.restype = wt.HANDLE
+    _user32.GetClipboardSequenceNumber.argtypes = []
+    _user32.GetClipboardSequenceNumber.restype = wt.DWORD
+    _kernel32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+    _kernel32.GlobalAlloc.restype = wt.HANDLE
+    _kernel32.GlobalLock.argtypes = [wt.HANDLE]
+    _kernel32.GlobalLock.restype = ctypes.c_void_p
+    _kernel32.GlobalUnlock.argtypes = [wt.HANDLE]
+    _kernel32.GlobalUnlock.restype = wt.BOOL
+    _kernel32.GlobalFree.argtypes = [wt.HANDLE]
+    _kernel32.GlobalFree.restype = wt.HANDLE
+    _kernel32.GlobalSize.argtypes = [wt.HANDLE]
+    _kernel32.GlobalSize.restype = ctypes.c_size_t
+    _CLIP_OK = True
+except Exception:
+    _CLIP_OK = False
+
+
+def get_clipboard_seq():
+    if not _CLIP_OK:
+        return 0
+    try:
+        return int(_user32.GetClipboardSequenceNumber())
+    except Exception:
+        return 0
+
+
+def _open_clipboard():
+    for _ in range(5):
+        if _user32.OpenClipboard(None):
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def _set_clipboard_bytes(fmt, data):
+    if not _CLIP_OK or not _open_clipboard():
+        return False
+    try:
+        _user32.EmptyClipboard()
+        h = _kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(data))
+        if not h:
+            return False
+        ptr = _kernel32.GlobalLock(h)
+        if not ptr:
+            _kernel32.GlobalFree(h)
+            return False
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            _kernel32.GlobalUnlock(h)
+        if not _user32.SetClipboardData(fmt, h):
+            _kernel32.GlobalFree(h)
+            return False
+        return True
+    finally:
+        _user32.CloseClipboard()
+
+
+def get_clipboard_text():
+    if not _CLIP_OK or not _user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+        return None
+    if not _open_clipboard():
+        return None
+    try:
+        h = _user32.GetClipboardData(_CF_UNICODETEXT)
+        if not h:
+            return None
+        size = _kernel32.GlobalSize(h)
+        if size and size > _MAX_CLIP_TEXT * 2:
+            return None
+        ptr = _kernel32.GlobalLock(h)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            _kernel32.GlobalUnlock(h)
+    finally:
+        _user32.CloseClipboard()
+
+
+def set_clipboard_text(text):
+    return _set_clipboard_bytes(_CF_UNICODETEXT, (text + "\x00").encode("utf-16-le"))
+
+
+def get_clipboard_image_png():
+    if not _CLIP_OK or not _user32.IsClipboardFormatAvailable(_CF_DIB):
+        return None
+    if not _open_clipboard():
+        return None
+    try:
+        h = _user32.GetClipboardData(_CF_DIB)
+        if not h:
+            return None
+        size = _kernel32.GlobalSize(h)
+        if not size or size > 32 * 1024 * 1024:
+            return None
+        ptr = _kernel32.GlobalLock(h)
+        if not ptr:
+            return None
+        try:
+            dib = ctypes.string_at(ptr, size)
+        finally:
+            _kernel32.GlobalUnlock(h)
+    finally:
+        _user32.CloseClipboard()
+    try:
+        hdr_size = struct.unpack_from("<I", dib, 0)[0]
+        bpp = struct.unpack_from("<H", dib, 14)[0] if len(dib) >= 16 else 24
+        bi_comp = struct.unpack_from("<I", dib, 16)[0] if len(dib) >= 20 else 0
+        clr_used = struct.unpack_from("<I", dib, 32)[0] if len(dib) >= 36 else 0
+        extra_masks = 12 if (hdr_size == 40 and bi_comp == 3) else 0
+        palette = (clr_used or (1 << bpp if bpp <= 8 else 0)) * 4
+        off = 14 + hdr_size + extra_masks + palette
+        bmp = struct.pack("<2sIHHI", b"BM", 14 + len(dib), 0, 0, off) + dib
+        img = Image.open(io.BytesIO(bmp))
+        out = io.BytesIO()
+        img.save(out, "PNG")
+        png = out.getvalue()
+        return png if len(png) <= _MAX_CLIP_IMG else None
+    except Exception:
+        return None
+
+
+def set_clipboard_image_png(png_bytes):
+    try:
+        img = Image.open(io.BytesIO(png_bytes)).convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, "BMP")
+        return _set_clipboard_bytes(_CF_DIB, buf.getvalue()[14:])
+    except Exception:
+        return False
+
+
+def get_clipboard_files():
+    if not _CLIP_OK or not _user32.IsClipboardFormatAvailable(_CF_HDROP):
+        return None
+    if not _open_clipboard():
+        return None
+    try:
+        h = _user32.GetClipboardData(_CF_HDROP)
+        if not h:
+            return None
+        count = _shell32.DragQueryFileW(h, 0xFFFFFFFF, None, 0)
+        paths = []
+        for i in range(count):
+            n = _shell32.DragQueryFileW(h, i, None, 0)
+            buf = ctypes.create_unicode_buffer(n + 1)
+            _shell32.DragQueryFileW(h, i, buf, n + 1)
+            if buf.value:
+                paths.append(buf.value)
+        return paths or None
+    finally:
+        _user32.CloseClipboard()
+
+
+def set_clipboard_files(paths):
+    if not paths:
+        return False
+    # DROPFILES struct (20 bytes): pFiles=20, pt=(0,0), fNC=0, fWide=1
+    header = struct.pack("<IiiII", 20, 0, 0, 0, 1)
+    body = ("\x00".join(paths) + "\x00\x00").encode("utf-16-le")
+    return _set_clipboard_bytes(_CF_HDROP, header + body)
+
+
+def read_clipboard_payload():
+    """Read current clipboard text or image as a wire payload (skipping CF_HDROP files)."""
+    with _CLIP_LOCK:
+        if _CLIP_OK and _user32.IsClipboardFormatAvailable(_CF_HDROP):
+            return None
+        text = get_clipboard_text()
+        if text is not None:
+            data = text.encode("utf-8")
+            if len(data) <= _MAX_CLIP_TEXT:
+                return b"T" + data
+            return None
+        png = get_clipboard_image_png()
+        if png is not None:
+            return b"I" + png
+        return None
+
+
+def apply_clipboard_payload(payload):
+    """Write an incoming M_CLIPBOARD payload to the local Windows clipboard and return new seq."""
+    if not payload:
+        return get_clipboard_seq()
+    kind, body = payload[:1], payload[1:]
+    with _CLIP_LOCK:
+        if kind == b"T":
+            try:
+                set_clipboard_text(body.decode("utf-8"))
+            except Exception:
+                pass
+        elif kind == b"I":
+            set_clipboard_image_png(body)
+        return get_clipboard_seq()
+
+
 def exe_command():
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
@@ -365,27 +586,35 @@ class FileReceiver:
     def __init__(self, transfers):
         self.transfers = transfers
         self.open = {}  # fid -> [fh, part_path, final_path, size, received, name]
+        self.meta = {}  # fid -> optional metadata dict
 
     def start(self, info, target_path=None):
         fid = int(info["id"])
         name = safe_name(info["name"])
+        base_dir = None
+        first_part = None
         if target_path:
             final = target_path
         else:
             dest_dir = info.get("dest_dir")
             if not dest_dir or not os.path.isdir(dest_dir):
                 dest_dir = RECEIVE_DIR
+            base_dir = dest_dir
             rel_dir = info.get("rel_dir")
             if rel_dir:
                 parts = [safe_name(p) for p in str(rel_dir).replace("\\", "/").split("/")
                          if p and p not in (".", "..")]
                 if parts:
+                    first_part = parts[0]
                     dest_dir = os.path.join(dest_dir, *parts)
             os.makedirs(dest_dir, exist_ok=True)
             final = unique_path(os.path.join(dest_dir, name))
         part = final + ".sdpart"
         fh = open(part, "wb")
         self.open[fid] = [fh, part, final, int(info["size"]), 0, name]
+        if "paste_batch" in info:
+            root_path = os.path.join(base_dir, first_part) if (base_dir and first_part) else final
+            self.meta[fid] = {"paste_batch": info["paste_batch"], "root": root_path}
         self.transfers.update(fid, name, 0, int(info["size"]), "down")
 
     def chunk(self, payload):
@@ -411,6 +640,7 @@ class FileReceiver:
         return final
 
     def abort(self, fid, reason="aborted"):
+        self.meta.pop(fid, None)
         entry = self.open.pop(fid, None)
         if entry:
             entry[0].close()
@@ -472,7 +702,7 @@ def collect_drop_files(paths):
     return items
 
 
-def send_files_batch(conn, items, transfers, dest_dir=None, on_done=None):
+def send_files_batch(conn, items, transfers, dest_dir=None, on_done=None, paste_batch=None):
     """Send a list of (path, rel_dir) pairs sequentially over a connection."""
     for path, rel_dir in items:
         if conn.closed:
@@ -482,6 +712,8 @@ def send_files_batch(conn, items, transfers, dest_dir=None, on_done=None):
             extra["dest_dir"] = dest_dir
         if rel_dir:
             extra["rel_dir"] = rel_dir
+        if paste_batch:
+            extra["paste_batch"] = paste_batch
         send_file(conn, path, transfers, extra=extra or None)
     if on_done:
         on_done()
@@ -528,6 +760,8 @@ class HostServer:
         self.keyboard = KeyController()
         self.pressed_keys = set()
         self.mon = None
+        self.clip_seq = get_clipboard_seq()
+        self.paste_batches = {}
 
     def status(self, text):
         self.ui_call(lambda: self.on_status(text))
@@ -651,7 +885,9 @@ class HostServer:
 
         self.status(f"● Connected: {addr[0]} is controlling this PC")
         receiver = FileReceiver(self.transfers)
+        self.clip_seq = get_clipboard_seq()
         threading.Thread(target=self._frame_loop, args=(conn,), daemon=True).start()
+        threading.Thread(target=self._clipboard_loop, args=(conn,), daemon=True).start()
         try:
             while True:
                 mtype, payload = conn.recv()
@@ -730,6 +966,35 @@ class HostServer:
                 except Exception:
                     pass
 
+    def _clipboard_loop(self, conn):
+        while not conn.closed and self.running:
+            time.sleep(0.3)
+            if conn.closed:
+                break
+            seq = get_clipboard_seq()
+            if seq == self.clip_seq:
+                continue
+            self.clip_seq = seq
+            payload = read_clipboard_payload()
+            if payload:
+                try:
+                    conn.send(M_CLIPBOARD, payload)
+                except Exception:
+                    break
+
+    def _trigger_paste(self):
+        try:
+            ctrl_held = (Key.ctrl_l in self.pressed_keys or Key.ctrl_r in self.pressed_keys
+                         or Key.ctrl in self.pressed_keys)
+            v_key = KeyCode.from_char("v")
+            if ctrl_held:
+                self.keyboard.tap(v_key)
+            else:
+                with self.keyboard.pressed(Key.ctrl):
+                    self.keyboard.tap(v_key)
+        except Exception:
+            pass
+
     def _to_screen(self, nx, ny):
         m = self.mon
         x = m["left"] + min(max(nx, 0.0), 1.0) * (m["width"] - 1)
@@ -787,9 +1052,33 @@ class HostServer:
         elif mtype == M_FILE_CHUNK:
             receiver.chunk(payload)
         elif mtype == M_FILE_END:
-            receiver.end(json.loads(payload))
+            info = json.loads(payload)
+            fid = int(info["id"])
+            meta = receiver.meta.pop(fid, None)
+            final = receiver.end(info)
+            if final and meta and "paste_batch" in meta:
+                pb = meta["paste_batch"]
+                bid, total = pb["id"], int(pb["total"])
+                batch = self.paste_batches.setdefault(bid, {"total": total, "done": 0, "roots": []})
+                root_p = meta["root"]
+                if root_p not in batch["roots"]:
+                    batch["roots"].append(root_p)
+                batch["done"] += 1
+                if batch["done"] >= batch["total"]:
+                    self.paste_batches.pop(bid, None)
+                    with _CLIP_LOCK:
+                        ok = set_clipboard_files(batch["roots"])
+                        self.clip_seq = get_clipboard_seq()
+                    if ok:
+                        self._trigger_paste()
         elif mtype == M_FILE_ERR:
-            receiver.abort(int(json.loads(payload)["id"]), "sender error")
+            fid = int(json.loads(payload)["id"])
+            meta = receiver.meta.pop(fid, None)
+            if meta and "paste_batch" in meta:
+                self.paste_batches.pop(meta["paste_batch"]["id"], None)
+            receiver.abort(fid, "sender error")
+        elif mtype == M_CLIPBOARD:
+            self.clip_seq = apply_clipboard_payload(payload)
         elif mtype == M_LIST:
             d = json.loads(payload)
             conn.send_json(M_LIST_RESULT, list_directory(d.get("path", "")))
@@ -867,9 +1156,12 @@ class ViewerWindow:
         self.disp = (0, 0, 1, 1)
         self.canvas_size = (1280, 720)
         self.held = {}  # keycode -> ident
+        self.suppressed_keys = set()
         self.last_move = 0
         self.browser = None
         self.closed = False
+        self.clip_seq = get_clipboard_seq()
+        self.last_file_paste_seq = None
 
         self.address = address
         self.last_img = None
@@ -932,13 +1224,17 @@ class ViewerWindow:
         self.canvas.bind("<Shift-MouseWheel>", lambda e: self.on_wheel(e, horizontal=True))
         self.canvas.bind("<KeyPress>", self.on_key_down)
         self.canvas.bind("<KeyRelease>", self.on_key_up)
+        self.canvas.bind("<FocusIn>", lambda e: self.sync_local_clipboard())
         self.canvas.bind("<FocusOut>", lambda e: self.release_held())
+        self.win.bind("<FocusIn>", lambda e: self.sync_local_clipboard())
         self.win.bind("<F11>", lambda e: self.toggle_fullscreen())
         self.canvas.focus_set()
         enable_file_drop(self.win, app.ui_call, self.on_drop_files)
 
         self.send_quality()
+        self.sync_local_clipboard(force=True)
         threading.Thread(target=self.recv_loop, daemon=True).start()
+        threading.Thread(target=self.clipboard_loop, daemon=True).start()
         self.poll()
 
     def update_title(self):
@@ -995,6 +1291,8 @@ class ViewerWindow:
                 elif mtype == M_LIST_RESULT:
                     d = json.loads(payload)
                     self.app.ui_call(lambda d=d: self.browser and self.browser.show(d))
+                elif mtype == M_CLIPBOARD:
+                    self.clip_seq = apply_clipboard_payload(payload)
                 elif mtype == M_BYE:
                     reason = "The remote PC ended the session."
                     break
@@ -1072,9 +1370,56 @@ class ViewerWindow:
             return {"c": e.keysym.lower()}
         return None
 
+    def sync_local_clipboard(self, force=False):
+        if self.closed:
+            return
+        seq = get_clipboard_seq()
+        if not force and seq == self.clip_seq:
+            return
+        self.clip_seq = seq
+        payload = read_clipboard_payload()
+        if payload:
+            try:
+                self.conn.send(M_CLIPBOARD, payload)
+            except Exception:
+                pass
+
+    def clipboard_loop(self):
+        while not self.closed:
+            time.sleep(0.3)
+            if self.closed:
+                break
+            self.sync_local_clipboard()
+
+    def _try_paste_local_files(self):
+        with _CLIP_LOCK:
+            seq = get_clipboard_seq()
+            if seq == self.last_file_paste_seq:
+                return False
+            if not _CLIP_OK or not _user32.IsClipboardFormatAvailable(_CF_HDROP):
+                return False
+            paths = get_clipboard_files()
+        if not paths:
+            return False
+        items = collect_drop_files(paths)
+        if not items:
+            return False
+        self.last_file_paste_seq = seq
+        self.clip_seq = seq
+        pb = {"id": secrets.randbits(31), "total": len(items)}
+        threading.Thread(target=send_files_batch, args=(self.conn, items, self.transfers),
+                         kwargs={"paste_batch": pb}, daemon=True).start()
+        self.status.set(f"Pasting {len(items)} file(s) to remote desktop…")
+        return True
+
     def on_key_down(self, e):
         if e.keysym == "F11":
             return "break"
+        if (e.state & 0x4) and e.keysym.lower() == "v":
+            if self._try_paste_local_files():
+                self.suppressed_keys.add(e.keycode)
+                return "break"
+            self.sync_local_clipboard()
         ident = self.held.get(e.keycode) or self.key_ident(e)
         if ident:
             self.held[e.keycode] = ident
@@ -1082,6 +1427,9 @@ class ViewerWindow:
         return "break"
 
     def on_key_up(self, e):
+        if e.keycode in self.suppressed_keys:
+            self.suppressed_keys.discard(e.keycode)
+            return "break"
         ident = self.held.pop(e.keycode, None) or self.key_ident(e)
         if ident:
             self.safe_send_json(M_KEY, {"k": ident, "down": False})
