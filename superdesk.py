@@ -160,6 +160,15 @@ def recv_exact(sock, n):
     return bytes(buf)
 
 
+def enable_keepalive(sock):
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 10_000, 3_000))
+    except Exception:
+        pass
+
+
 def exe_command():
     if getattr(sys, "frozen", False):
         return f'"{sys.executable}"'
@@ -389,6 +398,7 @@ class HostServer:
         self.running = False
         self.conn = None
         self.peer = None
+        self._conn_lock = threading.Lock()
         self.settings = dict(QUALITY_PRESETS["Medium"])
         self.transfers = Transfers()
         self.mouse = MouseController()
@@ -448,12 +458,14 @@ class HostServer:
             pass
 
     def disconnect(self):
-        if self.conn:
+        with self._conn_lock:
+            conn = self.conn
+        if conn:
             try:
-                self.conn.send(M_BYE)
+                conn.send(M_BYE)
             except Exception:
                 pass
-            self.conn.close()
+            conn.close()
 
     def _accept_loop(self):
         while self.running:
@@ -461,9 +473,6 @@ class HostServer:
                 sock, addr = self.srv.accept()
             except OSError:
                 break
-            if self.conn is not None:
-                sock.close()  # only one viewer at a time
-                continue
             threading.Thread(target=self._handle, args=(sock, addr), daemon=True).start()
 
     def _handshake(self, sock):
@@ -489,13 +498,15 @@ class HostServer:
                                    "h": self.mon["height"], "version": VERSION})
         sock.settimeout(None)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        enable_keepalive(sock)
         return conn
 
     def _handle(self, sock, addr):
         try:
             conn = self._handshake(sock)
         except Exception as e:
-            self.status(f"Rejected {addr[0]}: {e}")
+            if self.conn is None:
+                self.status(f"Rejected {addr[0]}: {e}")
             try:
                 sock.close()
             except Exception:
@@ -505,7 +516,16 @@ class HostServer:
                 self.status(f"Waiting for connection on port {self.port}…")
             return
 
-        self.conn, self.peer = conn, addr[0]
+        with self._conn_lock:
+            old = self.conn
+            self.conn, self.peer = conn, addr[0]
+        if old is not None:
+            try:
+                old.send(M_BYE)
+            except Exception:
+                pass
+            old.close()
+
         self.status(f"● Connected: {addr[0]} is controlling this PC")
         receiver = FileReceiver(self.transfers)
         threading.Thread(target=self._frame_loop, args=(conn,), daemon=True).start()
@@ -520,10 +540,15 @@ class HostServer:
         finally:
             conn.close()
             receiver.abort_all()
-            self._release_all_keys()
-            self.conn, self.peer = None, None
-            if self.running:
-                self.status(f"Viewer disconnected. Waiting on port {self.port}…")
+            is_current = False
+            with self._conn_lock:
+                if self.conn is conn:
+                    self.conn, self.peer = None, None
+                    is_current = True
+            if is_current:
+                self._release_all_keys()
+                if self.running:
+                    self.status(f"Viewer disconnected. Waiting on port {self.port}…")
 
     def _placeholder_frame(self, text):
         from PIL import ImageDraw
@@ -652,8 +677,10 @@ class HostServer:
                              kwargs={"fid": req, "extra": {"req": req}}, daemon=True).start()
 
     def send_file_to_viewer(self, path):
-        if self.conn:
-            threading.Thread(target=send_file, args=(self.conn, path, self.transfers), daemon=True).start()
+        with self._conn_lock:
+            conn = self.conn
+        if conn:
+            threading.Thread(target=send_file, args=(conn, path, self.transfers), daemon=True).start()
 
 
 # --------------------------------------------------------------------------- #
@@ -691,6 +718,7 @@ def viewer_connect(host, port, password):
         raise ConnectionError("Unexpected reply from host.")
     sock.settimeout(None)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    enable_keepalive(sock)
     return conn, json.loads(payload)
 
 
@@ -1289,7 +1317,10 @@ class App:
         self.cfg.setdefault("password", random_password())
         if self.cfg.get("port") in (None, 7070):
             self.cfg["port"] = DEFAULT_PORT
-        self.cfg.setdefault("auto_host", False)
+        if self.cfg.get("config_version", 1) < 2:
+            self.cfg["auto_host"] = True
+            self.cfg["config_version"] = 2
+        self.cfg.setdefault("auto_host", True)
         self.cfg.setdefault("quality", "Medium")
         recent = self.cfg.get("recent", [])
         self.cfg["recent"] = [r if isinstance(r, dict) else {"addr": r} for r in recent][:MAX_RECENT]
@@ -1328,13 +1359,14 @@ class App:
         self._build_sidebar(body)
         self._build_main(body)
         self.refresh_address()
-        self.update_host_ui("Offline — click Start Hosting to allow remote access.")
+        auto_start = self.cfg["auto_host"] or startup
+        self.update_host_ui("Starting host…" if auto_start else "Offline — click Start Hosting to allow remote access.")
 
         self.root.after(15, self.process_queue)
         threading.Thread(target=self._discover_loop, daemon=True).start()
         self.root.after(3000, self._prune_discovered)
-        if self.cfg["auto_host"] or startup:
-            self.root.after(300, self.toggle_host)
+        if auto_start:
+            self.root.after(50, self.start_host)
         if startup:
             self.root.after(500, self.root.iconify)
 
@@ -1417,6 +1449,7 @@ class App:
                                  width=14, disabledbackground="#FAFAFA", disabledforeground=TEXT)
         self.pw_entry.pack(ipady=4, ipadx=6)
         self.pw_entry.bind("<FocusOut>", lambda e: self.save_password())
+        self.pw_entry.bind("<Return>", lambda e: (self.save_password(), self.root.focus_set()))
         FlatButton(row, "👁", self.toggle_pw_visible, bg="white", fg=MUTED, hover="#EEEEEE",
                    font=("Segoe UI", 11), padx=6, pady=2).pack(side=tk.LEFT, padx=(6, 0))
         FlatButton(row, "New", self.new_password, bg="white", fg=RED, hover="#FDECEB",
@@ -1590,14 +1623,20 @@ class App:
         self.pw_entry.configure(show="" if self.pw_entry.cget("show") else "•")
 
     def save_password(self):
-        if not self.host:
-            self.cfg["password"] = self.pw_var.get().strip()
+        pw = self.pw_var.get().strip()
+        if len(pw) < 6:
+            if self.host:
+                self.pw_var.set(self.host.password)
+                self.set_status("Password must be at least 6 characters.", RED)
+            return
+        if pw != self.cfg.get("password"):
+            self.cfg["password"] = pw
             save_config(self.cfg)
+            if self.host:
+                self.host.password = pw
+                self.set_status("Password updated for future connections.")
 
     def new_password(self):
-        if self.host:
-            messagebox.showinfo(APP_NAME, "Stop hosting first to change the password.")
-            return
         self.pw_var.set(random_password())
         self.save_password()
 
@@ -1614,8 +1653,14 @@ class App:
         save_config(self.cfg)
         if not self.host:
             self.refresh_address()
+            if auto:
+                self.start_host()
         elif changed:
-            messagebox.showinfo(APP_NAME, "Stop and start hosting again to use the new port.")
+            if self.host.conn:
+                messagebox.showinfo(APP_NAME, "Stop and start hosting again to use the new port.")
+            else:
+                self.stop_host()
+                self.start_host()
         self.set_status("Settings saved.")
 
     # ---------------------------------------------------------- recent cards
@@ -1726,20 +1771,13 @@ class App:
             if self.host:
                 self.set_status("Superdesk ready. Waiting for incoming connections.")
 
-    def toggle_host(self):
+    def start_host(self):
         if self.host:
-            self.host.stop()
-            self.host = None
-            self.host_btn.configure(text="▶  Start Hosting")
-            self.host_btn.set_colors(RED, RED_HOVER, "white")
-            self.pw_entry.configure(state="normal")
-            self.refresh_address()
-            self.update_host_ui("Offline — click Start Hosting to allow remote access.")
-            self.set_status("Hosting stopped.", GREY)
             return
         pw = self.pw_var.get().strip()
         if len(pw) < 6:
             messagebox.showwarning(APP_NAME, "Please use a password of at least 6 characters.")
+            self.update_host_ui("Offline — click Start Hosting to allow remote access.")
             return
         self.save_password()
         try:
@@ -1747,15 +1785,32 @@ class App:
             self.host.start()
         except OSError as e:
             self.host = None
+            self.update_host_ui("Offline — click Start Hosting to allow remote access.")
             messagebox.showerror(APP_NAME, f"Could not start hosting (ports {self.cfg['port']}–"
                                            f"{self.cfg['port'] + 19} are all unavailable):\n{e}")
             return
         self.host_btn.configure(text="■  Stop Hosting")
         self.host_btn.set_colors("#F1F1F1", "#E4E4E4", TEXT)
-        self.pw_entry.configure(state="disabled")
         self.refresh_address()
         if self.host.port != self.cfg["port"]:
             self.set_status(f"Port {self.cfg['port']} was busy, using port {self.host.port} instead.")
+
+    def stop_host(self):
+        if not self.host:
+            return
+        self.host.stop()
+        self.host = None
+        self.host_btn.configure(text="▶  Start Hosting")
+        self.host_btn.set_colors(RED, RED_HOVER, "white")
+        self.refresh_address()
+        self.update_host_ui("Offline — click Start Hosting to allow remote access.")
+        self.set_status("Hosting stopped.", GREY)
+
+    def toggle_host(self):
+        if self.host:
+            self.stop_host()
+        else:
+            self.start_host()
 
     def kick(self):
         if self.host:

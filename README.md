@@ -9,16 +9,16 @@ Personal remote desktop app for Windows with **no time limits**, **two-way file 
 - End-to-end **AES-256-GCM** encryption derived from your access password (PBKDF2-SHA256)
 - Recent sessions grid with saved thumbnails and optional remembered passwords (encrypted with Windows DPAPI)
 - Automatic port fallback starting at TCP **7171** (avoids conflicting with AnyDesk on port 7070)
-- Optional auto-hosting and launch-at-Windows-startup for unattended access
+- Automatic hosting on launch (ready for incoming connections immediately), plus optional launch-at-Windows-startup for unattended access
 - Single portable `Superdesk.exe` — no installer or Python required on target PCs
 
 ## Quick Start
 
 1. Build or copy `dist\Superdesk.exe` onto **both** Windows PCs and double-click it.
 2. **On the PC you want to control (Host):**
+   - Superdesk starts hosting automatically as soon as it opens (allow access if Windows Firewall prompts you).
    - Look at the **This Desk** sidebar on the left for your address and password.
-   - Click **▶ Start Hosting** and allow access if Windows Firewall prompts you.
-   - Optional: click **☰ → Settings** and enable **Launch Superdesk when Windows starts** for unattended access.
+   - Optional: click **☰ → Settings** and enable **Launch Superdesk when Windows starts** for unattended access after a reboot.
 3. **On the PC you control from (Viewer):**
    - Enter the host's address in the top **Enter Remote Address** bar and click **Connect ➜**.
    - Enter the password when prompted (tick **Remember password** for one-click reconnects from **Recent Sessions**).
